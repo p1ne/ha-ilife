@@ -11,7 +11,7 @@ Custom Home Assistant integration for ILIFE robot vacuums.
 - **ILIFE Clean** app (Tuya cloud) — used by newer models. The T20s pairs
   via a `SmartLife-XXXX` Wi-Fi hotspot and the app itself documents linking
   through the Smart Life/Tuya ecosystem. Tested with the **ILIFE T20s**, the
-  **A30 Pro** and the **V20**, all three with the map of their last clean.
+  **A30 Pro**, the **A12 Pro** and the **V20**, all with the map of their last clean.
 
 <p align="center">
   <img src="docs/screenshot-1.png" width="300" alt="Card — status, map and controls">
@@ -303,7 +303,8 @@ unless the Cloud Project is authorized for it.
 
 1. A model that stores a map. Confirmed on the **ILIFE V20** (contributed and
    tested in [#28](https://github.com/maximedeprince/ha-ilife/issues/28)), the
-   **ILIFE A30 Pro** and the **ILIFE T20s**
+   **ILIFE A30 Pro**, the **ILIFE A12 Pro**
+   ([#51](https://github.com/maximedeprince/ha-ilife/issues/51)) and the **ILIFE T20s**
    ([#24](https://github.com/maximedeprince/ha-ilife/issues/24)).
 2. The **Sweeping Robot Open Service** authorized on your Tuya Cloud Project
    (**Cloud → your project → Service API → Go to Authorize**). Free, and not
@@ -348,7 +349,9 @@ depend on the brand:
 | Protocol | App `mapType` | Models | Map |
 |---|---|---|---|
 | `slam_x9` | 3 | ILIFE A10 / A10s / A10 White / L100, X900 / X910, ZACO A10, AVA PRO MAX | saved map with rooms, room / zone clean, go to point |
-| `realtime` | 1, 2, 4 | V3x, V5x, A4s Pro, A8 / A80, A9 / A9s, B5 Max, W400 / W450… | live cleaning map, as before |
+| `w450` | 4 | W400 / W450 / W455, ZACO W450 | the whole current clean, path and dock, drawn as the app does; history thumbnails |
+| `x801` | 2 | A9s Pro, ZACO A9s Pro, X801 | the whole current / last clean (cleaned area, obstacles, robot and dock), kept once docked |
+| `realtime` | 1 | V3x, V5x, A4s Pro, A8 / A80, A9 / A9s, B5 Max… | live cleaning map, as before |
 
 A model missing from the table is classified from the properties it reports.
 
@@ -405,6 +408,19 @@ three rooms. A model without a saved map shows its last clean's live map, as
 before. ILIFE A10 / L100 owners, please report how the commands go. Not available yet: virtual walls and
 no-go zones, and switching between saved maps (the app's selected map is used).
 
+On the **W450 family** (floor washers), polling only ever sees a few of the robot's
+map posts, so the map is rebuilt, as the app does, from the cloud's history of the
+current clean's posts (`RealTimeMap` and `RealMapRoadData`): read once when a clean
+starts, then only the new posts while the robot is out, and nothing while it is docked
+apart from a check every 30 minutes. The camera keeps the last clean once the robot is
+back, and the cleaning history shows each clean's map. Contributed and checked on a
+real W450 by [@p1ne](https://github.com/p1ne) ([#40](https://github.com/maximedeprince/ha-ilife/pull/40)).
+
+On the **X801 family** (A9s Pro, ZACO A9s Pro, X801), the map is likewise rebuilt from
+the `RealTimeMap` timeline, with its own cell types (cleaned track, outline and dock)
+kept once the robot is docked and after a restart. Contributed and checked on a real
+ZACO A9s Pro by [@wgorzawski](https://github.com/wgorzawski) ([#47](https://github.com/maximedeprince/ha-ilife/pull/47)).
+
 ## Rooms, programs and schedules (ILIFE Clean)
 
 Laser models that keep rooms store them in product data points outside the
@@ -414,7 +430,9 @@ log; other models get the features only if they report the same data points.
 
 - **Room names** come from the app (`MapRoomInfo…`): the map, the card and the
   vacuum's `rooms` attribute use them. Renaming a room in the app shows up within
-  five minutes.
+  five minutes. Until a room is renamed, the app reports no names at all: the rooms
+  then come from the map, as the app numbers them (`Room 1`, `Room 2`…; `"Room1"`,
+  as the app writes it, works too).
 - **Cleaning selected rooms** — the card's *Rooms* chips, or:
 
   ```yaml
@@ -449,6 +467,13 @@ with your model, **debug logs** and the **diagnostics file** (see below) — tha
 what lets me add support. For a **blank or wrong map**, the diagnostics file is
 the key: it lists the map fields your model actually reports, with their sizes
 and headers, and what the decoder made of them.
+
+Some robots shown in ILIFE Home, and other brands' apps, are on **3irobotix's own
+AIoT cloud** rather than on Alibaba's or Tuya's (the ILIFE T60s, the 3i P10 Ultra:
+[#26](https://github.com/maximedeprince/ha-ilife/issues/26),
+[#37](https://github.com/maximedeprince/ha-ilife/issues/37)). That cloud is not
+supported yet. [`tools/aiot_probe.py`](tools/aiot_probe.py) logs in to it from your
+own account and lists what a backend would need, masking everything private.
 
 ## Troubleshooting — debug logs
 

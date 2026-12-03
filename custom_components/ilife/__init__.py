@@ -218,6 +218,8 @@ class ILifeTuyaCoordinator(DataUpdateCoordinator):
         self.model: dict[str, dict] = {}
         self.properties: dict[str, Any] = {}
         self.room_names: dict[int, str] = {}
+        # Rooms of the newest map ({room id: name as drawn}), set by the map camera.
+        self.map_rooms: dict[int, str] = {}
         self._properties_next = 0.0
         # Cleaning history: one stored map per clean (A30 Pro), newest first, in the
         # card's "cleans" shape; start, area and duration come from each record.
@@ -232,6 +234,31 @@ class ILifeTuyaCoordinator(DataUpdateCoordinator):
     @property
     def supports_room_clean(self) -> bool:
         return CLEAN_ROOMS_CODE in self.properties
+
+    @property
+    def rooms(self) -> dict[int, str]:
+        """{room id: name} of the rooms this vacuum can be sent to. Names come from the
+        app's MapRoomInfo DPs, which stay empty until a room is renamed there (#41); the
+        rooms of the newest map fill in, under the names the app shows for them
+        ("Room 1"...). Only on a model that cleans by room: elsewhere they would be
+        buttons that do nothing."""
+        if not self.supports_room_clean:
+            return dict(self.room_names)
+        return {**self.map_rooms, **self.room_names}
+
+    def resolve_room_names(self, map_room_ids=None) -> dict[int, str]:
+        """{room id: name} for the active map, using the decoded map's room ids if known."""
+        ids = self.map_rooms if map_room_ids is None else map_room_ids
+        return parse_room_names(self.properties, map_room_ids=ids or None)
+
+    def set_map_rooms(self, rooms: dict[int, str]) -> None:
+        """Store the decoded map's fallback rooms and re-pick the matching MapRoomInfo
+        slot so vacuum.rooms stays aligned with the camera (#41, #44)."""
+        new_names = self.resolve_room_names(rooms) if self.properties else self.room_names
+        if rooms != self.map_rooms or new_names != self.room_names:
+            self.map_rooms = dict(rooms)
+            self.room_names = new_names
+            self.async_update_listeners()
 
     @property
     def schedules(self) -> dict[int, dict]:
@@ -356,7 +383,7 @@ class ILifeTuyaCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("ILIFE Clean product properties unavailable", exc_info=True)
             return
         try:
-            self.room_names = parse_room_names(self.properties)
+            self.room_names = self.resolve_room_names()
         except Exception:  # noqa: BLE001 — names are cosmetic, keep the old ones
             _LOGGER.debug("ILIFE Clean room names unreadable", exc_info=True)
 

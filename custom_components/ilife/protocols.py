@@ -7,8 +7,9 @@ config's `mapType` per productKey (RobotFragment): 1 = gyro / real-time map, 2 =
 built on the ILIFE app (ILIFE, ZACO, AVA...), so an ILIFE A10 and an AVA PRO MAX speak
 the same protocol.
 
-mapType 3 (SlamX9Protocol) and 4 (W450Protocol) have dedicated implementations; everything else keeps the real-time map
-behaviour the integration always had. A device whose productKey is unknown is classified
+mapType 2 (X801Protocol), 3 (SlamX9Protocol) and 4 (W450Protocol) have dedicated
+implementations; everything else keeps the real-time map behaviour the integration
+always had. A device whose productKey is unknown is classified
 from the properties it reports.
 """
 from __future__ import annotations
@@ -21,7 +22,7 @@ from typing import Any
 from homeassistant.exceptions import HomeAssistantError
 
 from .api import ILifeError
-from .const import CLEANING_MODES, DOMAIN, PAUSED_MODES
+from .const import CLEANING_MODES, DOCKED_MODES, DOMAIN, PAUSED_MODES, RETURNING_MODES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -171,6 +172,185 @@ class RealTimeMapProtocol(MapProtocol):
 
     def diagnostics(self) -> dict:
         return {"key": self.key, "live_cells": len(self._cells)}
+
+
+class X801Protocol(MapProtocol):
+    """X801 family (mapType 2): A9s Pro, ZACO A9s Pro, X801.
+
+    RealTimeMap.MapData holds the same 5-byte cell records as on the gyro models, but:
+
+    * a post carries only the cells that changed, and a 30 s poll sees a fraction of
+      the posts. As for the W450, the map is therefore the union of every RealTimeMap
+      post since RealTimeMapStart, read from the property timeline. It stays once the
+      robot is docked and is rebuilt after a restart of Home Assistant;
+    * the cell types differ. On a ZACO A9s Pro (a 26.6 m² clean: 2605 cells of type 4,
+      1283 of type 2, 397 of type 5, 3 of type 3): 4 is the robot's track, one cell
+      (10 cm) wide — their count is the cleaned area in 0.01 m² —, 2 outlines what
+      was cleaned (walls, furniture). 5 lies along that outline and is drawn apart;
+      what it means exactly is not known;
+    * the dock is ChargerPoint {"Piont": packed, "DisplaySwitch": 0/1}.
+    """
+
+    key = "x801"
+    TRACK = 4
+    OBSTACLE = 2
+    C_OBSTACLE = (0x75, 0x76, 0x7A, 255)  # readable on a dark dashboard too
+    C_OTHER = (0xFB, 0xA8, 0x3C, 255)
+
+    def __init__(self, api) -> None:
+        super().__init__(api)
+        self._cells: dict[tuple[int, int], int] = {}
+        # what the camera draws: replaced as a whole, never changed in place, since
+        # the image is drawn in the executor meanwhile
+        self._view: dict[tuple[int, int], int] = {}
+        self._session: Any = None
+        self._clean_time: int | None = None
+        self._ts = 0
+        self._pending = False
+        self._was_active = False
+        self._was_docked = False
+        self._posts = 0
+        self._dirty = False
+        self._version = 0
+        self.robot: tuple[int, int] | None = None
+        self.charger: tuple[int, int] | None = None
+
+    def _restart(self, since_ms: int) -> None:
+        self._cells = {}
+        self._clean_time = None
+        self._posts = 0
+        self._ts = since_ms - 1
+        self._pending = True
+        self._dirty = True
+
+    async def async_update(self, hass, state: dict) -> None:
+        import time as _time
+
+        from .map import unpack_point
+        from .map_w450 import current_clean
+
+        rtm = state.get("RealTimeMap")
+        rtm = rtm if isinstance(rtm, dict) else {}
+        mode = state.get("WorkMode")
+        cleaning = mode in CLEANING_MODES
+        active = cleaning or mode in RETURNING_MODES
+        now_ms = int(_time.time() * 1000)
+
+        map_start = int((getattr(self.api, "prop_times", {}) or {}).get("RealTimeMapStart") or 0)
+        session = (state.get("RealTimeMapStart"), map_start)
+        if session != self._session:
+            # new clean, or first poll: the whole map, from where this clean began
+            self._session = session
+            self._restart(map_start or now_ms - 86_400_000)
+        elif cleaning and self._was_docked:
+            # a clean whose RealTimeMapStart was not (yet) re-reported
+            self._restart(now_ms - 60_000)
+        if mode in DOCKED_MODES:
+            self._was_docked = True
+        elif cleaning:
+            self._was_docked = False
+
+        if active or self._was_active or self._pending:
+            try:
+                if not self._cells and self._ts < now_ms:
+                    # full load: newest first, stopping at the latest clean's start in case
+                    # RealTimeMapStart was not re-reported for an earlier clean
+                    items = await hass.async_add_executor_job(
+                        functools.partial(
+                            self.api.property_timeline, "RealTimeMap", self._ts + 1,
+                            now_ms + 60_000, ordered=False, stop=_reached_clean_start))
+                    items = await hass.async_add_executor_job(current_clean, items)
+                else:
+                    items = await hass.async_add_executor_job(
+                        self.api.property_timeline, "RealTimeMap", self._ts + 1, now_ms + 60_000)
+            except ILifeError:
+                _LOGGER.debug("ILIFE X801 map timeline unavailable", exc_info=True)
+            else:
+                self._pending = False
+                # a whole clean's posts are real work to decode: not in the event loop
+                await hass.async_add_executor_job(self._apply, items)
+        self._was_active = active
+        if cleaning and rtm.get("MapData"):
+            # the polled post too, should the timeline lag or fail — unless it is
+            # older than what the timeline gave, which would read as a new clean
+            ct = rtm.get("CleanTime")
+            if (self._clean_time is None
+                    or not (isinstance(ct, int) and not isinstance(ct, bool))
+                    or ct >= self._clean_time):
+                self._add(rtm)
+        if self._dirty or (not self._cells and self._view):
+            self._view = dict(self._cells)
+            self._dirty = False
+            self._version += 1
+
+        self.robot = unpack_point(rtm.get("CurrentPiont"))
+        charger = state.get("ChargerPoint")
+        if isinstance(charger, dict):
+            self.charger = (None if charger.get("DisplaySwitch") == 0
+                            else unpack_point(charger.get("Piont")))
+        else:
+            cp = state.get("ChargerPiont")
+            self.charger = (None if isinstance(cp, dict) and cp.get("DisplaySwitch") == 0
+                            else unpack_point(cp.get("Piont") if isinstance(cp, dict) else cp))
+
+    def _add(self, post: dict) -> None:
+        from .map import decode_cells
+
+        # CleanTime (s since the clean started) going back means a new clean has
+        # started: RealTimeMapStart is not always re-reported then (see W450Protocol)
+        ct = post.get("CleanTime")
+        if isinstance(ct, int) and not isinstance(ct, bool):
+            if self._clean_time is not None and ct < self._clean_time:
+                self._cells = {}
+                self._dirty = True
+            self._clean_time = ct
+        for x, y, t in decode_cells(post.get("MapData")):
+            if self._cells.get((x, y)) != t:
+                self._cells[(x, y)] = t
+                self._dirty = True
+
+    def _apply(self, items: list) -> None:
+        """Add timeline posts, oldest first (executor)."""
+        from .map_w450 import _post
+
+        for item in items:
+            self._ts = max(self._ts, int(item.get("timestamp") or 0))
+            self._add(_post(item))
+        self._posts += len(items)
+
+    def has_map(self, state: dict) -> bool:
+        return bool(self._view)
+
+    def render_key(self, state: dict):
+        return (self._version, self.robot, self.charger)
+
+    def render(self, state: dict) -> bytes | None:
+        from .map import FLOOR, WALL, render_cells_png
+
+        # to the types map.py draws; an unknown type keeps a value of its own
+        to = {self.TRACK: FLOOR, self.OBSTACLE: WALL, WALL: 255}
+        cells = [(x, y, to.get(t, t)) for (x, y), t in self._view.items()]
+        # the robot is about three cells wide: its track is widened by one on each side
+        return render_cells_png(cells, self.robot, self.charger, wall=self.C_OBSTACLE,
+                                other=self.C_OTHER, floor_pad=1)
+
+    def camera_attributes(self) -> dict | None:
+        # The camera keeps the whole last clean (rebuilt from the timeline), which
+        # beats the history thumbnail on this model: calibration_points tell the card
+        # to keep showing it when the robot is docked, and suit xiaomi-vacuum-map-card.
+        from .map import cells_calibration
+
+        if not self._view:
+            return None
+        cal = cells_calibration(list(self._view), self.robot, self.charger)
+        return {"calibration_points": cal} if cal else None
+
+    def diagnostics(self) -> dict:
+        types: dict[int, int] = {}
+        for t in self._view.values():
+            types[t] = types.get(t, 0) + 1
+        return {"key": self.key, "cells": len(self._view), "cell_types": types,
+                "timeline_posts": self._posts}
 
 
 class SlamX9Protocol(MapProtocol):
@@ -362,6 +542,9 @@ class W450Protocol(MapProtocol):
         from .map_w450 import W450Map
 
         self.map = W450Map()
+        # What the camera draws and the attributes read: replaced after each update,
+        # never changed in place, since the image is drawn in the executor meanwhile.
+        self._view = W450Map()
         self.charger = None
         self._session: Any = None
         self._map_ts = 0
@@ -382,7 +565,8 @@ class W450Protocol(MapProtocol):
         session = (state.get("RealTimeMapStart"), map_start)
         active = state.get("WorkMode") not in self._QUIET_MODES
         now = _time.time()
-        if session != self._session:
+        reset = session != self._session
+        if reset:
             # new clean (or first poll): rebuild the whole map, as the app does on open
             self.map.reset()
             self._map_ts = map_start - 1 if map_start else int(now * 1000) - 86_400_000
@@ -399,7 +583,7 @@ class W450Protocol(MapProtocol):
             maps = await hass.async_add_executor_job(
                 functools.partial(self.api.property_timeline, "RealTimeMap", self._map_ts + 1,
                                   end, ordered=False, stop=_reached_clean_start))
-            maps = current_clean(maps)
+            maps = await hass.async_add_executor_job(current_clean, maps)
             if maps:
                 first = int(maps[0].get("timestamp") or 0)
                 self._road_ts = max(self._road_ts, first - 1)
@@ -408,22 +592,30 @@ class W450Protocol(MapProtocol):
                 self.api.property_timeline, "RealTimeMap", self._map_ts + 1, end)
         roads = await hass.async_add_executor_job(
             self.api.property_timeline, "RealMapRoadData", self._road_ts + 1, end)
-        # one stream, in time order: a CleanTime drop in either resets the map
+        if maps or roads or reset:
+            # a whole clean's posts are real work to decode: not in the event loop
+            self._map_ts, self._road_ts, self._view = await hass.async_add_executor_job(
+                self._apply, maps, roads)
+            self._version += 1
+
+    def _apply(self, maps: list, roads: list) -> tuple[int, int, Any]:
+        """Add new posts of both properties in time order (executor). Returns the
+        newest timestamp of each and a copy of the map to draw."""
         merged = sorted([(int(i.get("timestamp") or 0), 0, i) for i in maps]
                         + [(int(i.get("timestamp") or 0), 1, i) for i in roads],
                         key=lambda e: (e[0], e[1]))
+        map_ts, road_ts = self._map_ts, self._road_ts
         for ts, kind, item in merged:
             if kind == 0:
                 self.map.add_map_post(item)
-                self._map_ts = max(self._map_ts, ts)
+                map_ts = max(map_ts, ts)
             else:
                 self.map.add_road_post(item)
-                self._road_ts = max(self._road_ts, ts)
-        if merged:
-            self._version += 1
+                road_ts = max(road_ts, ts)
+        return map_ts, road_ts, self.map.copy()
 
     def has_map(self, state: dict) -> bool:
-        return not self.map.empty()
+        return not self._view.empty()
 
     def render_key(self, state: dict):
         return (self._version, self.charger)
@@ -431,7 +623,7 @@ class W450Protocol(MapProtocol):
     def render(self, state: dict) -> bytes | None:
         from .map_w450 import render_png
 
-        return render_png(self.map, self.charger)
+        return render_png(self._view, self.charger)
 
     def camera_attributes(self) -> dict | None:
         # The camera keeps the whole last clean (rebuilt from the timeline), which is
@@ -439,7 +631,8 @@ class W450Protocol(MapProtocol):
         # showing it when the robot is docked, and suit xiaomi-vacuum-map-card.
         from .map_w450 import calibration
 
-        cal = calibration(self.map, self.charger) if not self.map.empty() else None
+        view = self._view
+        cal = calibration(view, self.charger) if not view.empty() else None
         return {"calibration_points": cal} if cal else None
 
     @staticmethod
@@ -447,14 +640,19 @@ class W450Protocol(MapProtocol):
         """CleanHistory packs -> CleanMapData the card and gallery can draw."""
         from .map_w450 import decode_history, to_clean_map
 
-        return to_clean_map(decode_history(packs)[0])
+        try:
+            return to_clean_map(decode_history(packs)[0])
+        except Exception:  # noqa: BLE001 — one unreadable clean, not the whole history
+            _LOGGER.debug("ILIFE W450 history map unreadable", exc_info=True)
+            return None
 
     def diagnostics(self) -> dict:
+        view = self._view
         types: dict[int, int] = {}
-        for t in self.map.cells.values():
+        for t in view.cells.values():
             types[t] = types.get(t, 0) + 1
-        return {"key": self.key, "cells": len(self.map.cells), "cell_types": types,
-                "path_segments": len(self.map.paths)}
+        return {"key": self.key, "cells": len(view.cells), "cell_types": types,
+                "path_segments": len(view.paths)}
 
 
 def product(device: dict) -> tuple[str, str, int] | None:
@@ -465,7 +663,8 @@ def detect(device: dict, state: dict | None) -> type[MapProtocol]:
     """Known productKey -> its mapType; unknown -> from the reported properties."""
     p = product(device)
     if p is not None:
-        return {3: SlamX9Protocol, 4: W450Protocol}.get(p[2], RealTimeMapProtocol)
+        return {2: X801Protocol, 3: SlamX9Protocol, 4: W450Protocol}.get(
+            p[2], RealTimeMapProtocol)
     if state and any(k in state for k in _SLAM_PROPS):
         return SlamX9Protocol
     return RealTimeMapProtocol
